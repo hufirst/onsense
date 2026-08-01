@@ -114,6 +114,26 @@ def is_registered(cli: str) -> bool:
     return _run([cli, "mcp", "get", "onsense"]).returncode == 0
 
 
+def _registration_problem(cli: str) -> str:
+    """Describe why an existing MCP registration is unusable, or '' when it looks healthy.
+
+    Detected: (1) a token baked into the registration env — it outlives every re-pairing and
+    silently wins over pair.json in old builds; (2) the client reporting that the server does
+    not start. Both make 're-pair and try again' useless advice.
+    """
+    out = ""
+    try:
+        v = _run([cli, "mcp", "get", "onsense"])
+        out = (v.stdout or "") + (v.stderr or "")
+    except Exception:
+        return ""
+    if "PHONE_TOKEN" in out:
+        return "a stale PHONE_TOKEN is baked into the registration env"
+    if "Failed to connect" in out:
+        return "the client cannot start the registered server"
+    return ""
+
+
 def register(base: str, token: str, local: bool = False, client: str = "claude"):
     cli = shutil.which(client)
 
@@ -146,12 +166,23 @@ def register(base: str, token: str, local: bool = False, client: str = "claude")
         return
 
     if is_registered(cli):
-        # Re-pairing: don't touch the MCP registration. remove/add would drop a running session's stdio
-        # connection and force a restart (a relic of the old env-passing approach). Updating pair.json alone applies automatically.
-        print(f"applying received data → updating pair.json (base={base} token={token[:4]}****)")
-        install_slash_command(client)
-        print("\n✅ Re-pairing complete — running sessions also use the new token/address from the next tool call (no restart needed).")
-        return
+        # Re-pairing: normally don't touch the MCP registration. remove/add would drop a running session's
+        # stdio connection and force a restart (a relic of the old env-passing approach). Updating
+        # pair.json alone applies automatically.
+        #
+        # Exception — a registration that is itself broken must be repaired, otherwise re-pairing can
+        # never fix the user's problem (observed: a leftover `PHONE_TOKEN=testtoken1234` from an early
+        # build, and registrations the client reports as 'Failed to connect'). Those users would
+        # re-pair forever with no effect.
+        problem = _registration_problem(cli)
+        if problem:
+            print(f"⚠️  repairing a broken MCP registration ({problem}) — re-registering")
+            _run([cli, "mcp", "remove", "onsense", "-s", "user"])
+        else:
+            print(f"applying received data → updating pair.json (base={base} token={token[:4]}****)")
+            install_slash_command(client)
+            print("\n✅ Re-pairing complete — running sessions also use the new token/address from the next tool call (no restart needed).")
+            return
 
     # First-time registration only: register the serve command at user scope. The token is not baked into env
     # (avoids staleness — pair.json is authoritative). PHONE_BASE is passed only as a first-connection hint (pair.json/mDNS refresh it afterward).

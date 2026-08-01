@@ -351,7 +351,7 @@ wheels = [
 
 [[package]]
 name = "onsense"
-version = "0.3.17"
+version = "0.3.18"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },
@@ -370,7 +370,7 @@ test = [
 requires-dist = [
     { name = "cryptography", specifier = ">=42" },
     { name = "httpx", specifier = ">=0.27" },
-    { name = "mcp", specifier = ">=1.2.0" },
+    { name = "mcp", specifier = ">=1.2.0,<2" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=7" },
     { name = "qrcode", specifier = ">=7.4" },
     { name = "zeroconf", specifier = ">=0.131" },

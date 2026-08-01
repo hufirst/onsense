@@ -4,6 +4,7 @@ Checks: Python · uv/uvx · dependencies (mcp/httpx/cryptography/zeroconf) · Cl
       mDNS phone discovery · phone HTTP reachability (/shot.jpg, token) · (Windows) firewall guidance.
 Reports each item as ✅/⚠️/❌ + next action. Exit code 1 if any ❌ is present.
 """
+import importlib
 import os
 import platform
 import shutil
@@ -13,7 +14,7 @@ import sys
 # Windows: 콘솔 없는 프로세스에서 powershell/netsh 를 띄울 때 빈 콘솔 창 억제.
 _NOWIN = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 
-from . import __version__, PAIR_PORT, PHONE_PORT, auth
+from . import __version__, PAIR_PORT, PHONE_PORT, PROTO, auth
 
 OK, WARN, FAIL = "✅", "⚠️ ", "❌"
 
@@ -70,17 +71,115 @@ def check_uv(r: Report):
                    f"recommended install: {install}  | or without uvx: pipx install onsense (or pip install onsense) then 'onsense pair'")
 
 
+def _dist_version(mod: str) -> str:
+    """Installed distribution version — __version__ attributes are often missing (reported as '?')."""
+    try:
+        from importlib.metadata import version as _v
+        return _v(mod)
+    except Exception:
+        return _try_import(mod) or "?"
+
+
 def check_deps(r: Report):
     for mod, hard in (("mcp", True), ("httpx", True), ("cryptography", True),
                       ("zeroconf", False), ("qrcode", False)):
         ver = _try_import(mod)
         if ver:
-            r.line(OK, f"dependency {mod}", ver)
+            r.line(OK, f"dependency {mod}", _dist_version(mod))
         elif hard:
             r.line(FAIL, f"dependency {mod}", "not installed", "It is installed automatically when run via uvx.")
         else:
             r.line(WARN, f"dependency {mod}", "not installed (optional)",
                    "zeroconf=auto-recovery on IP change, qrcode=pairing QR. Installed automatically when using uvx.")
+
+
+def check_mcp_api(r: Report):
+    """The symbols serve actually imports must exist — presence of the package is NOT enough.
+
+    Real incident (2026-07): mcp 2.0.0 removed `mcp.server.fastmcp`, so every fresh install
+    died at import while doctor still reported '✅ dependency mcp' and 'Core checks passed'.
+    """
+    ver = _dist_version("mcp")
+    try:
+        from mcp.server.fastmcp import FastMCP, Image  # noqa: F401
+    except Exception as e:
+        r.line(FAIL, "mcp API (mcp.server.fastmcp)", f"unusable with mcp {ver}: {type(e).__name__}: {e}",
+               "onsense requires mcp<2 (fastmcp was removed in mcp 2.0). "
+               "Reinstall a compatible version: uvx --with 'mcp<2' --from onsense onsense pair "
+               "(or `pip install 'mcp<2'` for a pip/pipx install), then run doctor again.")
+        return
+    r.line(OK, "mcp API (mcp.server.fastmcp)", f"importable (mcp {ver})")
+
+
+def check_serve_importable(r: Report):
+    """Definitive 'will serve start?' check — imports the actual server module.
+
+    Any fatal import error (dependency ABI break, syntax error, missing module) surfaces here
+    as ❌ instead of silently turning into 'MCP server failed to connect' inside the AI client.
+    """
+    try:
+        # import_module (not a plain import) so this stays a real, patchable runtime check.
+        importlib.import_module("onsense.server")
+    except Exception as e:
+        r.line(FAIL, "serve importable", f"{type(e).__name__}: {e}",
+               "`onsense serve` cannot start, so the AI client will show 'Failed to connect'. "
+               "Fix the error above (most often a dependency version), then run doctor again.")
+        return False
+    r.line(OK, "serve importable", "onsense.server loads")
+    return True
+
+
+def check_duplicate_installs(r: Report):
+    """Another onsense on the same machine shadowing this one.
+
+    Real incident (2026-07): a pip-installed onsense 0.1.0 in pyenv shadowed the uvx 0.3.17,
+    so scripts signed requests with the pre-HKDF algorithm and the phone answered 401 —
+    which reads exactly like 'wrong token', sending users into an endless re-pairing loop.
+    """
+    found = []
+    try:
+        from importlib.metadata import distributions
+        for d in distributions():
+            try:
+                if (d.metadata["Name"] or "").lower() != "onsense":
+                    continue
+            except Exception:
+                continue
+            loc = getattr(d, "_path", None)
+            found.append((d.version, str(loc) if loc else "?"))
+    except Exception:
+        pass
+    # Also probe the ambient interpreters on PATH — the shadowing copy usually lives in a DIFFERENT
+    # environment (pyenv/system python) that importlib.metadata here cannot see.
+    seen_paths = set()
+    for py in ("python3", "python"):
+        exe = _which(py)
+        if not exe or exe in seen_paths:
+            continue
+        seen_paths.add(exe)
+        try:
+            # cwd=temp so the current directory (a source checkout when run from the repo) is not
+            # mistaken for an installed copy — that would report a phantom '0.0.0+dev' duplicate.
+            import tempfile
+            p = subprocess.run(
+                [exe, "-c", "import onsense;print(onsense.__version__);print(onsense.__file__)"],
+                capture_output=True, text=True, timeout=20, cwd=tempfile.gettempdir(), **_NOWIN)
+        except Exception:
+            continue
+        out = (p.stdout or "").strip().splitlines()
+        if p.returncode == 0 and len(out) >= 2 and out[0] != __version__:
+            found.append((out[0], out[1]))
+
+    # A source checkout reports 0.0.0+dev (no metadata) — that is a working tree, not a rival install.
+    others = sorted({f for f in found if f[0] != __version__ and not f[0].startswith("0.0.0+dev")})
+    if not others:
+        r.line(OK, "onsense installs", f"single version in this environment (v{__version__})")
+        return
+    detail = ", ".join(f"v{v} at {p}" for v, p in others)
+    r.line(WARN, "onsense installs", f"other version(s) visible: {detail}",
+           "A different onsense earlier on sys.path/PATH can sign requests with an older "
+           "algorithm and cause 401s that re-pairing will never fix. "
+           "Remove the stale one, e.g. `pip uninstall onsense` in that environment.")
 
 
 def check_claude(r: Report):
@@ -109,6 +208,17 @@ def check_claude(r: Report):
                        "Re-register: claude mcp remove onsense -s user && uvx onsense pair")
             else:
                 r.line(OK, "onsense MCP registration", "registered" + (f" ({cmd})" if cmd else ""))
+            # The client reports whether the registered server actually starts. A registration that
+            # never connects is invisible otherwise — the user just sees 'no onsense tools'.
+            if "Failed to connect" in out:
+                r.line(FAIL, "onsense MCP connection", "registered but the client cannot start it",
+                       "Check the 'serve importable' / 'mcp API' results above — they show why. "
+                       "After fixing, re-register with `uvx onsense pair`.")
+            # A token baked into the registration environment outlives every re-pairing.
+            if "PHONE_TOKEN" in out:
+                r.line(WARN, "onsense MCP registration", "a PHONE_TOKEN is baked into the registration env",
+                       "pair.json is the source of truth; a stale registered token confuses debugging. "
+                       "Re-register without it: claude mcp remove onsense -s user && uvx onsense pair")
         else:
             r.line(WARN, "onsense MCP registration", "not registered",
                    "Pairing with the phone via uvx onsense pair registers it automatically.")
@@ -131,7 +241,11 @@ def discover(r: Report):
     try:
         from .server import discover_bases
     except Exception as e:
-        r.line(WARN, "mDNS discovery", f"unavailable: {e}")
+        # Do NOT report a fatal server-import failure as a benign 'mDNS unavailable' warning —
+        # that mis-attribution hid a completely broken install (2026-07 mcp 2.0 incident).
+        # check_serve_importable() already reported the real cause as ❌; stay quiet-but-honest here.
+        r.line(WARN, "mDNS phone discovery", "skipped — onsense.server could not be imported",
+               f"Fix the 'serve importable' failure above first ({type(e).__name__}).")
         return []
     bases = discover_bases(timeout=4.0)
     if bases:
@@ -168,10 +282,27 @@ def check_reach(r: Report, bases, base_arg, token):
                 _report_phone_version(r, base)
                 return
             if resp.status_code in (401, 403):
-                r.line(FAIL, "phone HTTP reach", f"{base} ({resp.status_code} auth failure)",
-                       "Token/signature mismatch. Check the --token value, and if you just re-paired, "
-                       "an already-running Claude MCP process may still be holding the old PHONE_TOKEN, so "
-                       "restart Claude or kill the onsense serve process and retry.")
+                # The phone tells us WHICH verification step failed (reason category, no secrets).
+                # 'sig_mismatch' with a correct token means a different signing algorithm — i.e. a
+                # stale/shadowing onsense install — and re-pairing will never fix that.
+                reason = ""
+                try:
+                    reason = (resp.json() or {}).get("reason", "")
+                except Exception:
+                    pass
+                hints = {
+                    "sig_mismatch": "The signature does not match. If you just re-paired and it still fails, "
+                                    "another onsense version is signing the request (see 'onsense installs' above) "
+                                    "or the phone holds a different token — re-pair once, then remove stale installs.",
+                    "ts_window": "The phone and PC clocks differ by more than 5 minutes. Fix the system time on both.",
+                    "bad_enc": "Protocol version mismatch between the app and this package. Update both to the latest.",
+                    "replay": "The request was rejected as a replay. Retry once.",
+                }
+                base_hint = ("Token/signature mismatch. If you just re-paired, an already-running MCP process may "
+                             "still hold the old token — restart the AI client and retry.")
+                r.line(FAIL, "phone HTTP reach",
+                       f"{base} ({resp.status_code} auth failure{', reason=' + reason if reason else ''})",
+                       hints.get(reason.split()[0] if reason else "", base_hint))
                 return
             r.line(WARN, "phone HTTP reach", f"{base} (HTTP {resp.status_code})")
         except Exception as e:
@@ -189,6 +320,18 @@ def _report_phone_version(r: Report, base: str):
             j = resp.json()
             r.line(OK, "phone app version",
                    f"onSense {j.get('versionName', '?')} (code {j.get('versionCode', '?')})")
+            # Wire-protocol skew: versionName alone cannot tell whether the two sides can talk.
+            # Apps older than the proto field simply omit it — treat that as 'unknown', not a failure.
+            proto = j.get("proto")
+            if proto is None:
+                r.line(WARN, "wire protocol", f"phone does not report proto (PC proto {PROTO})",
+                       "Update the phone app to the latest version so version skew can be detected.")
+            elif int(proto) != PROTO:
+                r.line(FAIL, "wire protocol", f"phone proto {proto} ≠ PC proto {PROTO}",
+                       "The app and this package speak different wire protocols; requests will fail auth. "
+                       "Update both to the latest version (Play Store app + uvx onsense).")
+            else:
+                r.line(OK, "wire protocol", f"proto {PROTO} on both sides")
     except Exception:
         pass  # Older apps don't support /version — ignore
 
@@ -281,6 +424,9 @@ def main(args) -> int:
     check_python(r)
     check_uv(r)
     check_deps(r)
+    check_mcp_api(r)
+    check_serve_importable(r)
+    check_duplicate_installs(r)
     check_claude(r)
     check_slash_command(r)
     print()

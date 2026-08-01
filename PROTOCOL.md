@@ -58,6 +58,24 @@ Verification (constant-time):
 
 The `/health` (clip daemon) and `/version` (phone) endpoints are unauthenticated.
 
+### 401 responses
+
+A rejected request returns `401` with a JSON body:
+
+```json
+{"error": "unauthorized", "hint": "...", "reason": "sig_mismatch", "proto": "1"}
+```
+
+`reason` is the verification step that failed — one of `missing_ts` / `missing_nonce` /
+`missing_sig` / `missing_enc` / `bad_enc` / `bad_ts` / `ts_window` / `sig_mismatch` / `replay` /
+`empty_token`. It carries **no secret material** (no token, no fingerprint, no expected signature);
+those stay in the phone's local log only.
+
+The reason exists because a bare "token mismatch — pair again" is actively misleading: a
+`sig_mismatch` from a correct token means the *client is signing differently* (an outdated or
+shadowing install), and no amount of re-pairing will ever fix it. Clients should surface `reason`
+verbatim in diagnostics (`onsense doctor` does).
+
 ## 4. Body encryption (AES-256-GCM)
 
 Sensitive bodies — camera frames, photos, sensor JSON, files, clipboard — are encrypted.
@@ -106,3 +124,20 @@ application layer; the daemon is intended for trusted private networks only.
 
 `X-Enc` carries an explicit `…/v1` tag so the algorithm can be rotated without ambiguity.
 `info` strings in §2 are likewise versioned.
+
+Additionally, both sides publish a numeric **wire-protocol revision**: `onsense.PROTO` (PC) and
+`CameraService.PROTO` (Android), exposed by the phone's unauthenticated `/version` as
+`{"proto": 1, …}`. `onsense doctor` compares them and reports a mismatch explicitly, so version
+skew appears as "phone proto 2 ≠ PC proto 1" instead of an unexplained 401. Bump both sides
+together on any breaking wire change. Apps predating the field omit it; that is reported as
+unknown, not as a failure.
+
+## 7. Media endpoints
+
+`/photo?id=&max_width=` returns a JPEG that is **already upright**: the phone applies the source
+EXIF orientation to the pixels before re-encoding. This is required, not cosmetic — the downscale
+step decodes and re-compresses, which discards EXIF, so without it a portrait photo arrives rotated
+and the consuming AI wastes tokens re-capturing and rotating it.
+
+`/photos` metadata therefore reports `w`/`h` **as delivered** (swapped for 90°/270° sources), plus
+the original `orientation` (EXIF value, diagnostics) and `upright: true`.

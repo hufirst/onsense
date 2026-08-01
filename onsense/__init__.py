@@ -14,6 +14,11 @@ except _PkgNotFound:  # 메타데이터 없는 소스 체크아웃(미설치)일
 
 # Constants agreed with the phone app (android: CameraService.PORT / Auth / NSD)
 PHONE_PORT = 8080
+# Wire-protocol revision (HKDF key derivation + HMAC signing + AES-GCM body sealing).
+# Bump ONLY on a breaking wire change, and bump Android CameraService.PROTO together.
+# doctor compares this with the phone's /version.proto so version skew is visible instead of
+# surfacing as an unexplained 401.
+PROTO = 1
 MDNS_TYPE = "_onsense._tcp.local."
 TOKEN_HEADER = "X-Token"
 PAIR_PORT = 8765

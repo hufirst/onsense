@@ -46,12 +46,15 @@ def _load_pair() -> dict:
 
 
 def _init_phone_token() -> str:
-    """Priority: environment variable > pair.json > empty"""
-    env_token = os.environ.get("PHONE_TOKEN", "").strip()
-    if env_token:
-        return env_token
-    pair = _load_pair()
-    return pair.get("token", "")
+    """Token priority — delegated to clip.load_token so there is exactly ONE rule in the codebase.
+
+    Rule: explicit --token > pair.json > ONSENSE_TOKEN/PHONE_TOKEN env.
+    pair.json MUST beat env: a stale exported/registered PHONE_TOKEN (e.g. a leftover
+    `testtoken1234` in the MCP registration) would otherwise silently 401 every request
+    forever, and re-pairing would not fix it. Regression: tests/test_token_priority.py.
+    """
+    from . import clip
+    return clip.load_token()
 
 
 PHONE_BASE = os.environ.get("PHONE_BASE")

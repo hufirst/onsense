@@ -451,7 +451,8 @@ def get_cam_fps() -> str:
 def set_cam_fps(fps: int) -> str:
     """Change the phone's camera FPS setting.
 
-    fps: 15 (high performance), 2 (balanced, recommended), 0 (power-saving/on-demand)
+    fps: 2 (balanced, recommended), 0 (power-saving/on-demand).
+    15 (high performance) is a Pro feature — on the free tier the phone caps it to 2.
     """
     if fps not in (0, 2, 15):
         return "❌ fps must be one of 0 (power-saving), 2 (balanced), 15 (high performance)"
@@ -459,8 +460,15 @@ def set_cam_fps(fps: int) -> str:
         resp = _plain("POST", f"/settings/cam_fps?fps={fps}")
         data = json.loads(resp.decode("utf-8"))
         if data.get("status") == "ok":
-            label = {15: "high performance", 2: "balanced", 0: "power-saving (on-demand)"}.get(fps, "")
-            return f"✓ FPS setting changed: {fps} ({label})"
+            labels = {15: "high performance", 2: "balanced", 0: "power-saving (on-demand)"}
+            # 폰이 실제로 적용한 값을 보고한다. 무료 티어는 15를 2로 캡하므로
+            # 요청값을 그대로 되돌려주면 사용자는 15fps가 걸린 줄 안다(암묵적 열화).
+            applied = data.get("fps", fps)
+            if applied != fps:
+                return (f"⚠️ Requested {fps} but the phone applied {applied} "
+                        f"({labels.get(applied, '')}). {fps} fps is a Pro feature — "
+                        f"the free tier caps continuous capture at 2 fps.")
+            return f"✓ FPS setting changed: {applied} ({labels.get(applied, '')})"
         return f"❌ setting failed: {data}"
     except Exception as e:
         return f"❌ FPS setting failed: {e}"

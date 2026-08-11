@@ -208,6 +208,14 @@ def discover_bases(timeout: float = 1.5) -> list:
             return []
 
 
+class PhoneAuthError(RuntimeError):
+    """The phone rejected our token (401).
+
+    Distinguished from other errors because during mDNS fallback a 401 usually means we reached
+    SOMEONE ELSE'S onSense device, not that our own pairing is broken — the two need opposite fixes.
+    """
+
+
 def _http(base: str, path: str, want_headers: bool = False):
     import httpx
     # HMAC signature headers — sign over the canonical path (with sorted query) (matches the phone's verification, blocks parameter tampering)
@@ -222,7 +230,8 @@ def _http(base: str, path: str, want_headers: bool = False):
             hint = (r.json() or {}).get("hint", "")
         except Exception:
             hint = (r.text or "")[:200]
-        raise RuntimeError(f"phone response {r.status_code}: {hint or '(no details)'}")
+        err = PhoneAuthError if r.status_code == 401 else RuntimeError
+        raise err(f"phone response {r.status_code}: {hint or '(no details)'}")
     if token:  # Decrypt the response body (respAad = request nonce + canonical path binding)
         aad = crypto.resp_aad("GET", path, headers[auth.NONCE_HEADER])
         data = crypto.open_(crypto.aead_key(token), aad, r.content)
@@ -267,7 +276,8 @@ def _plain_http(base: str, method: str, path: str, body: bytes = b""):
             hint = (r.json() or {}).get("hint", "")
         except Exception:
             hint = (r.text or "")[:200]
-        raise RuntimeError(f"phone response {r.status_code}: {hint or '(no details)'}")
+        err = PhoneAuthError if r.status_code == 401 else RuntimeError
+        raise err(f"phone response {r.status_code}: {hint or '(no details)'}")
     return r.content
 
 
@@ -317,6 +327,7 @@ def _get(path: str, want_headers: bool = False):
             return _http(base, path, want_headers)
         except _CONN_ERRS:
             pass
+    strangers = []
     for cand in discover_bases():
         if cand in tried:
             continue
@@ -327,6 +338,18 @@ def _get(path: str, want_headers: bool = False):
             return data
         except _CONN_ERRS:
             continue
+        except PhoneAuthError:
+            # Another onSense device on the same network answered and refused our token. That is NOT a
+            # broken pairing — telling the user to re-pair here would make them pair with the wrong phone.
+            strangers.append(cand)
+            continue
+    if strangers:
+        raise RuntimeError(
+            "Your paired phone is unreachable, and the onSense device(s) found on this network are "
+            "not yours (they rejected your token). Do NOT re-pair unless you mean to switch phones — "
+            "instead check that YOUR phone's onSense app is sharing and on the same Wi-Fi. "
+            f"[paired: {base or 'none'} · other devices seen: {', '.join(strangers)}]"
+        )
     raise RuntimeError(
         "Cannot reach the phone. Check that the phone onSense app is [Started]/sharing and "
         "on the same Wi-Fi as the PC. (diagnose with uvx onsense doctor) "
@@ -374,9 +397,31 @@ def recent_photos(limit: int = 8) -> str:
 
 @mcp.tool()
 @metrics.track_tool("get_photo")
-def get_photo(id: int, max_width: int = 1024) -> Image:
-    """Fetch the photo for the id returned by recent_photos (downscaled to max_width)."""
-    return Image(data=_get(f"/photo?id={id}&w={max_width}"), format="jpeg")
+def get_photo(id: int, max_width: int = 1024, save_original: bool = False) -> list:
+    """Fetch the photo for the id returned by recent_photos, AND save it on the PC. Returns the image + {"path"} JSON.
+
+    The save is the point: an image that only lands in the conversation is gone once the session ends,
+    so the user cannot find it again later. Every fetched photo is written to the same folder as
+    get_reference (the user's Downloads folder), never a temp folder.
+    The file is first named photo_<id>.jpg — a placeholder. After you look at the image,
+    ALWAYS call rename_photo(path, "<what it actually shows>") so the user can find it by name later
+    (e.g. "whiteboard meeting notes", "receipt 2026-08"). You have already seen the image at that point,
+    so naming costs nothing extra — never fetch it a second time just to name it.
+    save_original=True re-fetches at the highest resolution the phone will serve, for archival
+    (two phone fetches, slower); the default saves exactly the downscaled bytes you were shown.
+    Note this is NOT necessarily the camera-roll original: the free tier caps every image transfer
+    at 720p (long edge 1280 / short edge 720), the same limit as capture.
+    """
+    data = _get(f"/photo?id={id}&w={max_width}")
+    to_save = _get(f"/photo?id={id}&w=0") if save_original else data
+    outdir = _onsense_dir()
+    path = os.path.join(outdir, f"photo_{id}.jpg")
+    with open(path, "wb") as f:
+        f.write(to_save)
+    return [Image(data=data, format="jpeg"),
+            json.dumps({"path": path, "bytes": len(to_save),
+                        "hint": "placeholder name — call rename_photo(path, <content-based name>) now"},
+                       ensure_ascii=False)]
 
 
 def _downloads_dir() -> str:
@@ -402,6 +447,42 @@ def _downloads_dir() -> str:
     return os.path.join(home, "Downloads")
 
 
+def _onsense_dir() -> str:
+    """The single folder every fetched file lands in. Created on demand."""
+    outdir = os.path.join(_downloads_dir(), "onSense")
+    os.makedirs(outdir, exist_ok=True)
+    return outdir
+
+
+def _sanitize(name: str) -> str:
+    """Strip path separators, control characters, and whitespace from a filename.
+
+    Unicode (e.g. Korean) is preserved — the point of a content-based name is that a human can read it.
+    """
+    import re
+
+    return re.sub(r'[\\/:*?"<>|\x00-\x1f\s]+', "_", os.path.basename(name))
+
+
+def _cap_bytes(text: str, max_bytes: int = 180) -> str:
+    """Truncate to a byte length the filesystem accepts (most cap a name at 255 bytes).
+
+    Counted in BYTES, not characters: a Korean name is 3 bytes per character in UTF-8, so it hits
+    the limit ~3x sooner than an English one. Cutting mid-character would produce invalid UTF-8,
+    hence the decode(errors="ignore") to drop a partial trailing character.
+    """
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", "ignore").rstrip("_.") or "file"
+
+
+def _safe_name(name: str, fallback: str) -> str:
+    """A filename safe on every OS: sanitized and length-capped, extension preserved."""
+    stem, ext = os.path.splitext(_sanitize(name))
+    return (_cap_bytes(stem) + _cap_bytes(ext, 20)) if stem or ext else fallback
+
+
 @mcp.tool()
 @metrics.track_tool("get_reference")
 def get_reference() -> str:
@@ -415,23 +496,56 @@ def get_reference() -> str:
     Always call this to fetch the phone's CURRENT designation — never reuse files already sitting in the
     save folder (they are stale copies from earlier fetches, not what the user has designated now).
     """
-    import re
-
     data, headers = _get("/reference", want_headers=True)
     mime = headers.get("X-Ref-Mime") or "application/octet-stream"
     from urllib.parse import unquote
     name = unquote(headers.get("X-Ref-Name") or "reference.bin")  # Phone sends it percent-encoded
-    # Replace only path separators, control characters, and whitespace — preserve Unicode filenames (e.g. non-ASCII)
-    safe = re.sub(r'[\\/:*?"<>|\x00-\x1f\s]+', "_", os.path.basename(name)) or "reference.bin"
-    outdir = os.path.join(_downloads_dir(), "onSense")
-    os.makedirs(outdir, exist_ok=True)
-    path = os.path.join(outdir, safe)
+    safe = _safe_name(name, "reference.bin")
+    path = os.path.join(_onsense_dir(), safe)
     with open(path, "wb") as f:
         f.write(data)
     # Don't send the full path (which includes the local username) in the plaintext /note query — just the filename. (security: minimize metadata)
     _notify_phone(f"AI fetched a file · {os.path.basename(path)}")
     return json.dumps({"path": path, "mime": mime, "bytes": len(data), "name": name},
                       ensure_ascii=False)
+
+
+@mcp.tool()
+@metrics.track_tool("rename_photo")
+def rename_photo(path: str, name: str) -> str:
+    """Rename a file fetched by get_photo/get_reference to a name describing what the image ACTUALLY shows.
+
+    Call this right after looking at a fetched image — photo_<id>.jpg tells the user nothing when they
+    open the folder weeks later. Describe the content ("whiteboard sprint plan", "parking receipt"),
+    do not restate the id. The extension is kept; a date prefix is fine. Collisions get a _2, _3 suffix
+    rather than overwriting. Only files inside the onSense folder can be renamed.
+    """
+    outdir = _onsense_dir()
+    src = os.path.realpath(path)
+    # Confine to the onSense folder: `name` is model-generated, and a "../.." in either argument
+    # must not let a rename escape into the rest of the user's filesystem.
+    if os.path.dirname(src) != os.path.realpath(outdir):
+        return f"❌ not an onSense file (only files under {outdir} can be renamed): {path}"
+    if not os.path.exists(src):
+        return f"❌ file not found: {path}"
+
+    ext = os.path.splitext(src)[1] or ".jpg"
+    # Drop a trailing extension only if it is really the file's own — otherwise a name that merely
+    # ends in a dotted token ("receipt 2026.08.10") would lose it and become "receipt_2026.08".
+    stem, given_ext = os.path.splitext(name)
+    # Fall back to the current name WITHOUT its extension — ext is re-attached below, and using the
+    # full basename here would yield a doubled "photo_1.jpg.jpg".
+    base = (_cap_bytes(_sanitize(stem if given_ext.lower() == ext.lower() else name))
+            or os.path.splitext(os.path.basename(src))[0])
+    dst = os.path.join(outdir, base + ext)
+    n = 2
+    while os.path.exists(dst) and dst != src:
+        dst = os.path.join(outdir, f"{base}_{n}{ext}")
+        n += 1
+    if dst == src:
+        return f"✓ already named: {src}"
+    os.rename(src, dst)
+    return json.dumps({"path": dst, "renamed_from": os.path.basename(src)}, ensure_ascii=False)
 
 
 @mcp.tool()

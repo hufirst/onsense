@@ -158,7 +158,8 @@ These tools are exposed to your AI client after pairing:
 | `get_live_frame()` | Capture the current camera frame from the phone (returns JPEG image) |
 | `read_sensors()` | Return phone sensor readings as JSON: battery level/charging state, ambient light (lux), accelerometer (x/y/z) |
 | `recent_photos(limit=10)` | List recent photos on the phone: id, name, date_added, size, width, height |
-| `get_photo(id, max_width=1024)` | Fetch a specific photo by id (downscaled to max_width); use ids from `recent_photos` |
+| `get_photo(id, max_width=1024, save_original=False)` | Fetch a specific photo by id (downscaled to max_width); use ids from `recent_photos`. **Also saves it** to the same Downloads folder as `get_reference` and returns the path, so the image survives the conversation. `save_original=True` archives full resolution instead of the downscaled copy |
+| `rename_photo(path, name)` | Rename a fetched file to describe what the image actually shows (`photo_1000024531.jpg` → `whiteboard_sprint_plan.jpg`). The AI calls this right after viewing, so it costs no extra tokens |
 | `get_reference()` | Fetch whatever the phone has designated as its **reference source** — a live camera frame, a captured photo, or an arbitrary file (incl. non-images) — saved to disk with path + metadata. The core of the file/capture bridge |
 | `get_cam_fps()` | Read the phone's current camera FPS setting (15 = high-performance, 2 = balanced, 0 = on-demand) |
 | `set_cam_fps(fps)` | Set the phone's camera FPS: `15` (high-performance), `2` (balanced, recommended), or `0` (power-saving / on-demand) |
